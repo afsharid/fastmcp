@@ -477,3 +477,54 @@ async def test_foreground_tool_with_docket_retry_resolves(policy: Retry):
     assert seen[0][0] is not seen[1][0]
     assert seen[0][1] == 1
     assert seen[1][1] == 1
+
+
+async def test_foreground_docket_retry_shared_with_call_argument():
+    """A sibling dependency using CallArgument('retry') gets the same Retry copy."""
+    from fastmcp import Client
+
+    server = FastMCP("foreground-retry-sibling")
+    server.add_extension(TasksExtension())
+    observed: list[Retry] = []
+
+    def inspect_retry(retry: Retry = CallArgument("retry")) -> int:
+        observed.append(retry)
+        return retry.attempt
+
+    @server.tool(task=True)
+    async def deliver(
+        attempt_from_sibling: int = Depends(inspect_retry),
+        retry: Retry = Retry(attempts=2),
+    ) -> str:
+        observed.append(retry)
+        return f"sibling={attempt_from_sibling},tool={retry.attempt}"
+
+    async with Client(server, mode="legacy") as client:
+        result = await client.call_tool("deliver", {}, raise_on_error=False)
+
+    assert not result.is_error
+    assert result.structured_content == {"result": "sibling=1,tool=1"}
+    assert len(observed) == 2
+    assert observed[0] is observed[1]
+
+
+async def test_foreground_custom_retry_key_error_is_not_masked():
+    """KeyError/IndexError in a custom Retry.__aenter__ must still surface."""
+    from fastmcp import Client
+
+    class BrokenRetry(Retry):
+        async def __aenter__(self):
+            raise KeyError("missing config key")
+
+    server = FastMCP("broken-retry")
+    server.add_extension(TasksExtension())
+
+    @server.tool(task=True)
+    async def deliver(retry: Retry = BrokenRetry(attempts=2)) -> str:
+        return "delivered"
+
+    async with Client(server, mode="legacy") as client:
+        result = await client.call_tool("deliver", {}, raise_on_error=False)
+
+    assert result.is_error
+    assert "Failed to resolve dependency 'retry' for deliver" in result.content[0].text

@@ -1029,29 +1029,19 @@ def without_injected_parameters(
     return wrapper
 
 
-def _resolve_foreground_docket_retry(dependency: Any) -> Any | None:
-    """Resolve a Docket Retry dependency when a tool runs in the foreground.
-
-    In a Docket worker, ``Retry.__aenter__`` reads ``current_execution`` to copy
-    itself with the active attempt number. Foreground calls have no Docket
-    execution context, so return a shallow copy with ``attempt = 1`` to match
-    ``Retry.__aenter__``'s per-call copy semantics.
-    """
+def _is_foreground_docket_retry(dependency: Any) -> bool:
+    """Return True if *dependency* is a Docket Retry with no active execution."""
     docket_deps = sys.modules.get("docket.dependencies")
     if docket_deps is None:
-        return None
+        return False
     retry_cls = getattr(docket_deps, "Retry", None)
     current_execution = getattr(docket_deps, "current_execution", None)
-    if (
-        retry_cls is None
-        or current_execution is None
-        or not isinstance(dependency, retry_cls)
-        or current_execution.get(None) is not None
-    ):
-        return None
-    retry_copy = copy.copy(dependency)
-    retry_copy.attempt = 1
-    return retry_copy
+    return (
+        retry_cls is not None
+        and current_execution is not None
+        and isinstance(dependency, retry_cls)
+        and current_execution.get(None) is None
+    )
 
 
 # --- Dependency resolution ---
@@ -1094,13 +1084,43 @@ async def _resolve_fastmcp_dependencies(
         async with AsyncExitStack() as stack:
             stack_token = _Depends.stack.set(stack)
             try:
+                # Resolve foreground Docket Retry dependencies before creating
+                # the frame so sibling CallArgument("retry") lookups receive
+                # the same memoized copy regardless of parameter order.
+                frame_arguments = dict(arguments)
+                for parameter, dependency in dependency_params.items():
+                    if parameter in frame_arguments or not _is_foreground_docket_retry(
+                        dependency
+                    ):
+                        continue
+                    try:
+                        frame_arguments[parameter] = await stack.enter_async_context(
+                            dependency.for_parameter(parameter)
+                        )
+                    except (FastMCPError, CycleError):
+                        raise
+                    except Exception as error:
+                        # ContextVar.get() raises an exact LookupError (not
+                        # KeyError/IndexError). Only fall back for that exact
+                        # missing-context error so real subclass bugs surface.
+                        if type(error) is LookupError:
+                            retry_copy: Any = copy.copy(dependency)
+                            retry_copy.attempt = 1
+                            frame_arguments[parameter] = retry_copy
+                        else:
+                            fn_name = getattr(fn, "__name__", repr(fn))
+                            raise RuntimeError(
+                                f"Failed to resolve dependency '{parameter}' "
+                                f"for {fn_name}"
+                            ) from error
+
                 # The frame memoizes each parameter per call, so a
                 # CallArgument() that references a sibling dependency gets
                 # the same value the function receives for it.
-                with frame_scope(fn, arguments) as frame:
+                with frame_scope(fn, frame_arguments) as frame:
                     resolved: dict[str, Any] = {}
 
-                    for parameter, dependency in dependency_params.items():
+                    for parameter in dependency_params:
                         # Resolve the dependency. The frame returns an
                         # explicitly provided argument as-is.
                         try:
@@ -1113,13 +1133,6 @@ async def _resolve_fastmcp_dependencies(
                             # would only hide that.
                             raise
                         except Exception as error:
-                            if isinstance(error, LookupError):
-                                foreground_retry = _resolve_foreground_docket_retry(
-                                    dependency
-                                )
-                                if foreground_retry is not None:
-                                    resolved[parameter] = foreground_retry
-                                    continue
                             fn_name = getattr(fn, "__name__", repr(fn))
                             raise RuntimeError(
                                 f"Failed to resolve dependency '{parameter}' "
